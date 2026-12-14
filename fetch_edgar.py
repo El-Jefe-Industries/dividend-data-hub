@@ -91,9 +91,11 @@ TAGS = {
         ("us-gaap", "LongTermDebtAndCapitalLeaseObligationsCurrent"),
         ("ifrs-full", "CurrentPortionOfLongtermBorrowings"),
     ],
+    "Cash_And_STI_Combined": [
+        ("us-gaap", "CashCashEquivalentsAndShortTermInvestments"),
+    ],
     "Cash": [
         ("us-gaap", "CashAndCashEquivalentsAtCarryingValue"),
-        ("us-gaap", "CashCashEquivalentsAndShortTermInvestments"),
         ("ifrs-full", "CashAndCashEquivalents"),
     ],
     "Short_Term_Investments": [
@@ -101,6 +103,19 @@ TAGS = {
         ("us-gaap", "ShortTermInvestments"),
         ("us-gaap", "AvailableForSaleSecuritiesDebtSecuritiesCurrent"),
         ("ifrs-full", "CurrentFinancialAssets"),
+    ],
+    "Noncurrent_Marketable_Securities": [
+        ("us-gaap", "MarketableSecuritiesNoncurrent"),
+        ("us-gaap", "AvailableForSaleSecuritiesDebtSecuritiesNoncurrent"),
+        ("us-gaap", "DebtSecuritiesAvailableForSaleNoncurrent"),
+    ],
+    "Nonmarketable_Securities": [
+        ("us-gaap", "OtherLongTermInvestments"),
+        ("us-gaap", "NonmarketableSecurities"),
+        ("us-gaap", "EquitySecuritiesWithoutReadilyDeterminableFairValueAmount"),
+    ],
+    "Long_Term_Investments_Combined": [
+        ("us-gaap", "LongTermInvestments"),
     ],
     "Shares_Out": [
         ("us-gaap", "WeightedAverageNumberOfDilutedSharesOutstanding"),
@@ -329,7 +344,9 @@ def process_ticker(row):
     if inc_tax is not None and not is_fresh(tax_end, anchor_end):
         inc_tax = None
 
-    # Balance sheet: Debt & Cash
+    # ------------------------------------------------------------------
+    # Balance Sheet: Total Debt
+    # ------------------------------------------------------------------
     lt_entries, _ = get_freshest_entries(facts_json, TAGS["Long_Term_Debt"], prefer_curr)
     lt_debt, lt_end = compute_instant(lt_entries)
     if lt_debt is not None and not is_fresh(lt_end, anchor_end):
@@ -354,19 +371,56 @@ def process_ticker(row):
         if stb is not None or cplt is not None:
             st_debt = (stb or 0) + (cplt or 0)
 
+    # ------------------------------------------------------------------
+    # Balance Sheet: Cash + Marketable & Non-Marketable Securities
+    # ------------------------------------------------------------------
+    comb_entries, _ = get_freshest_entries(facts_json, TAGS["Cash_And_STI_Combined"], prefer_curr)
+    comb_cash, comb_end = compute_instant(comb_entries)
+    if comb_cash is not None and not is_fresh(comb_end, anchor_end):
+        comb_cash, comb_end = None, None
+
     cash_entries, _ = get_freshest_entries(facts_json, TAGS["Cash"], prefer_curr)
     cash, cash_end = compute_instant(cash_entries)
     if cash is not None and not is_fresh(cash_end, anchor_end):
-        cash = None
+        cash, cash_end = None, None
 
     sti_entries, _ = get_freshest_entries(facts_json, TAGS["Short_Term_Investments"], prefer_curr)
     sti, sti_end = compute_instant(sti_entries)
     if sti is not None and not is_fresh(sti_end, anchor_end):
         sti = None
 
-    if lt_debt is not None or st_debt is not None:
-        net_debt = ((lt_debt or 0) + (st_debt or 0)) - ((cash or 0) + (sti or 0))
+    # Use combined Cash+STI subtotal when fresh and at least as recent as Cash (prevents double-counting)
+    if comb_cash is not None and (not cash_end or comb_end >= cash_end):
+        curr_cash_and_sti = comb_cash
     else:
+        curr_cash_and_sti = (cash or 0) + (sti or 0)
+
+    nc_mkt_entries, _ = get_freshest_entries(facts_json, TAGS["Noncurrent_Marketable_Securities"], prefer_curr)
+    nc_mkt, nc_mkt_end = compute_instant(nc_mkt_entries)
+    if nc_mkt is not None and not is_fresh(nc_mkt_end, anchor_end):
+        nc_mkt = None
+
+    non_mkt_entries, _ = get_freshest_entries(facts_json, TAGS["Nonmarketable_Securities"], prefer_curr)
+    non_mkt, non_mkt_end = compute_instant(non_mkt_entries)
+    if non_mkt is not None and not is_fresh(non_mkt_end, anchor_end):
+        non_mkt = None
+
+    # Fallback to umbrella LongTermInvestments ONLY if both specific non-current buckets are absent
+    lt_inv_fallback = None
+    if nc_mkt is None and non_mkt is None:
+        lt_inv_entries, _ = get_freshest_entries(facts_json, TAGS["Long_Term_Investments_Combined"], prefer_curr)
+        lt_inv_fallback, lt_inv_end = compute_instant(lt_inv_entries)
+        if lt_inv_fallback is not None and not is_fresh(lt_inv_end, anchor_end):
+            lt_inv_fallback = None
+
+    noncurr_securities = (nc_mkt or 0) + (non_mkt or 0) + (lt_inv_fallback or 0)
+    total_cash_and_sec = curr_cash_and_sti + noncurr_securities
+
+    if lt_debt is not None or st_debt is not None:
+        total_debt = (lt_debt or 0) + (st_debt or 0)
+        net_debt = total_debt - total_cash_and_sec
+    else:
+        total_debt = None
         net_debt = None
 
     shares_entries, _ = get_freshest_entries(facts_json, TAGS["Shares_Out"], prefer_curr, is_shares=True)
@@ -390,7 +444,12 @@ def process_ticker(row):
     else:
         flag = "OK"
 
-    print(f"[OK] {ticker} | {report_curr} | {anchor_end} | {source_mode} | {flag}")
+    print(
+        f"[OK] {ticker} | {report_curr} | {anchor_end} | {flag} | "
+        f"Debt={to_millions(total_debt)} | CurrCash={to_millions(curr_cash_and_sti)} | "
+        f"NC_Mkt={to_millions(nc_mkt)} | NonMkt={to_millions(non_mkt or lt_inv_fallback)} | "
+        f"NetDebt={to_millions(net_debt)}"
+    )
 
     return {
         "Ticker": ticker, "Exchange": exchange, "Report_Curr": report_curr,
