@@ -5,13 +5,18 @@ on:
     - cron: "0 5 * * 1" # Every Sunday at 10 PM MST / 11 PM MDT
   workflow_dispatch:
     inputs:
+      skip_edgar:
+        description: "Skip US EDGAR fetch (fast mode for Canada AI backfill runs)"
+        required: false
+        default: false
+        type: boolean
       force_refresh_canada:
         description: "Force refresh CANADA_AI tickers (ignores cooldown)"
         required: false
         default: false
         type: boolean
       max_canada_per_run:
-        description: "Max CANADA_AI tickers to process this run (default 40; use 80-100 for initial backfill)"
+        description: "Max CANADA_AI tickers this run (default 40; use 100 for backfill)"
         required: false
         default: "40"
         type: string
@@ -22,13 +27,13 @@ permissions:
 jobs:
   fetch-fundamentals:
     runs-on: ubuntu-latest
-    timeout-minutes: 30
+    timeout-minutes: 45
     steps:
       - name: Checkout repository
-        uses: actions/checkout@v4
+        uses: actions/checkout@v6
 
       - name: Set up Python
-        uses: actions/setup-python@v5
+        uses: actions/setup-python@v6
         with:
           python-version: "3.11"
 
@@ -36,20 +41,35 @@ jobs:
         run: pip install --upgrade google-genai
 
       - name: Run SEC EDGAR fetcher
+        if: ${{ inputs.skip_edgar != true }}
+        timeout-minutes: 15
         run: python -u fetch_edgar.py
 
-      - name: Run Canada AI extractor
-        env:
-          GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
-          FORCE_REFRESH: ${{ github.event.inputs.force_refresh_canada || 'false' }}
-          MAX_PER_RUN: ${{ github.event.inputs.max_canada_per_run || '40' }}
-        run: python -u fetch_canada_ai.py
-
-      - name: Commit and push fundamentals.csv
+      - name: Commit EDGAR progress
+        if: ${{ inputs.skip_edgar != true }}
         run: |
           git config --global user.name "github-actions[bot]"
           git config --global user.email "github-actions[bot]@users.noreply.github.com"
           git add fundamentals.csv
-          git diff --staged --quiet || git commit -m "Auto-update fundamentals.csv (EDGAR + Canada AI)"
+          git diff --staged --quiet || git commit -m "Auto-update fundamentals.csv (EDGAR)"
+          git pull --rebase
+          git push
+
+      - name: Run Canada AI extractor
+        timeout-minutes: 22
+        env:
+          GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
+          FORCE_REFRESH: ${{ github.event.inputs.force_refresh_canada || 'false' }}
+          MAX_PER_RUN: ${{ github.event.inputs.max_canada_per_run || '40' }}
+          MAX_RUNTIME_MINUTES: "18"
+        run: python -u fetch_canada_ai.py
+
+      - name: Commit Canada AI progress
+        if: always()
+        run: |
+          git config --global user.name "github-actions[bot]"
+          git config --global user.email "github-actions[bot]@users.noreply.github.com"
+          git add fundamentals.csv
+          git diff --staged --quiet || git commit -m "Auto-update fundamentals.csv (Canada AI)"
           git pull --rebase
           git push
