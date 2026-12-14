@@ -2,6 +2,7 @@ import csv
 import json
 import os
 import re
+import threading
 import time
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from datetime import datetime, date
@@ -19,8 +20,17 @@ PARTIAL_REFRESH_DAYS = 30       # Cooldown for fresh rows with expected MISSING 
 MAX_STALE_DAYS = 400            # Flag/refresh any period_end older than 400 days
 REQUEST_TIMEOUT_MS = 65 * 1000  # 65s per-request timeout (SDK expects milliseconds)
 MAX_WORKERS = 3                 # 3 parallel workers avoids Search grounding 504 bursts
+SAVE_EVERY = 15                 # Checkpoint-save fundamentals.csv every 15 completed tickers
 MAX_PER_RUN = int(os.environ.get("MAX_PER_RUN", "40") or "40")
+MAX_RUNTIME_MINUTES = float(os.environ.get("MAX_RUNTIME_MINUTES", "18") or "18")
 FORCE_REFRESH = os.environ.get("FORCE_REFRESH", "false").strip().lower() == "true"
+
+FIELDNAMES = [
+    "Ticker", "Exchange", "Report_Curr", "Period_End",
+    "Revenue", "Operating_Income", "DA", "Total_CapEx",
+    "Net_Interest", "Income_Tax", "Net_Debt", "Shares_Out",
+    "Data_Source", "Last_Updated", "Flag",
+]
 
 SYSTEM_INSTRUCTION = """You are a financial data extraction engine for a value investing spreadsheet.
 Use Google Search to find the most recent Trailing Twelve Months (TTM) financial figures (or latest full Fiscal Year ONLY if recent quarterly TTM data is unavailable) from official earnings releases, SEDAR+/investor relations, or reliable financial data summaries.
@@ -83,7 +93,6 @@ def parse_last_updated(row):
 
 
 def should_skip(existing_row):
-    """Skips recently updated, non-stale AI rows (including partial bank/insurer rows)."""
     if FORCE_REFRESH or not existing_row:
         return False
 
@@ -91,7 +100,6 @@ def should_skip(existing_row):
     flag = existing_row.get("Flag", "")
     period_end = existing_row.get("Period_End", "")
 
-    # Always upgrade rows moved off EDGAR or failed previously
     if not data_source.startswith("AI_") or data_source == "AI_ERROR":
         return False
     if is_period_stale(period_end) or "STALE_PERIOD" in flag or "REVIEW:" in flag:
@@ -101,7 +109,6 @@ def should_skip(existing_row):
     if flag.startswith("OK"):
         return age < REFRESH_DAYS
 
-    # Prevent infinite weekly retries on banks/insurers that naturally lack CapEx/NetDebt
     if flag.startswith("MISSING:") and (existing_row.get("Revenue") or existing_row.get("Operating_Income")):
         return age < PARTIAL_REFRESH_DAYS
 
@@ -109,7 +116,6 @@ def should_skip(existing_row):
 
 
 def queue_priority(prev_row):
-    """Fair rotation: 0 = brand new, 1 = error/stale/EDGAR-moved, 2 = routine refresh (oldest first)."""
     if not prev_row or not prev_row.get("Period_End"):
         return (0, date(1970, 1, 1))
     src = prev_row.get("Data_Source", "")
@@ -178,9 +184,31 @@ def validate_data(data, period_end, is_reit, prev_row):
     return " | ".join(flags) if flags else "OK"
 
 
-def extract_ticker(client, row, prev_row, stagger_idx=0):
+def write_output_csv(filepath, tickers, existing_rows):
+    """Atomically writes fundamentals.csv so checkpoints are never half-written."""
+    tmp_path = filepath + ".tmp"
+    seen = set()
+    written = 0
+    with open(tmp_path, "w", newline="", encoding="utf-8") as f:
+        writer = csv.DictWriter(f, fieldnames=FIELDNAMES)
+        writer.writeheader()
+        for t in tickers:
+            tk = t["Ticker"].strip()
+            if tk in existing_rows and tk not in seen:
+                writer.writerow(existing_rows[tk])
+                seen.add(tk)
+                written += 1
+    os.replace(tmp_path, filepath)
+    return written
+
+
+def extract_ticker(client, row, prev_row, stop_event, deadline, stagger_idx=0):
+    if stop_event.is_set() or time.monotonic() >= deadline:
+        return None
     if stagger_idx < MAX_WORKERS:
         time.sleep(0.4 * stagger_idx)
+        if stop_event.is_set() or time.monotonic() >= deadline:
+            return None
 
     ticker = row["Ticker"].strip()
     exchange = row["Exchange"].strip()
@@ -291,13 +319,6 @@ def main():
         )
     )
 
-    fieldnames = [
-        "Ticker", "Exchange", "Report_Curr", "Period_End",
-        "Revenue", "Operating_Income", "DA", "Total_CapEx",
-        "Net_Interest", "Income_Tax", "Net_Debt", "Shares_Out",
-        "Data_Source", "Last_Updated", "Flag",
-    ]
-
     existing_rows = {}
     if os.path.exists(OUTPUT_CSV):
         with open(OUTPUT_CSV, "r", newline="", encoding="utf-8") as f:
@@ -318,7 +339,6 @@ def main():
                 continue
             to_process.append((row, prev))
 
-    # Prioritize brand-new tickers first, then errors/stale, then oldest refreshed
     to_process.sort(key=lambda item: queue_priority(item[1]))
 
     total_due = len(to_process)
@@ -328,33 +348,43 @@ def main():
     else:
         log(f"[INFO] {total_due} CANADA_AI tickers due ({skipped} skipped).")
 
+    processed = 0
     if to_process:
-        log(f"[INFO] Processing {len(to_process)} CANADA_AI tickers with {MAX_WORKERS} parallel workers...")
+        stop_event = threading.Event()
+        deadline = time.monotonic() + (MAX_RUNTIME_MINUTES * 60)
+        log(
+            f"[INFO] Processing up to {len(to_process)} CANADA_AI tickers with {MAX_WORKERS} workers "
+            f"(graceful stop at {MAX_RUNTIME_MINUTES:.0f} min, checkpoint every {SAVE_EVERY})..."
+        )
         with ThreadPoolExecutor(max_workers=MAX_WORKERS) as executor:
             futures = {
-                executor.submit(extract_ticker, client, row, prev, idx): row["Ticker"].strip()
+                executor.submit(extract_ticker, client, row, prev, stop_event, deadline, idx): row["Ticker"].strip()
                 for idx, (row, prev) in enumerate(to_process)
             }
             for future in as_completed(futures):
                 tk = futures[future]
                 try:
-                    existing_rows[tk] = future.result()
+                    result = future.result()
                 except Exception as exc:
                     log(f"[ERROR] Unexpected worker error for {tk}: {exc}")
+                    continue
 
-    seen = set()
-    written = 0
-    with open(OUTPUT_CSV, "w", newline="", encoding="utf-8") as f:
-        writer = csv.DictWriter(f, fieldnames=fieldnames)
-        writer.writeheader()
-        for t in tickers:
-            tk = t["Ticker"].strip()
-            if tk in existing_rows and tk not in seen:
-                writer.writerow(existing_rows[tk])
-                seen.add(tk)
-                written += 1
+                if result is None:
+                    continue
 
-    log(f"Done! Processed {len(to_process)} CANADA_AI tickers. Total rows in {OUTPUT_CSV}: {written}.")
+                existing_rows[tk] = result
+                processed += 1
+
+                if processed % SAVE_EVERY == 0:
+                    written = write_output_csv(OUTPUT_CSV, tickers, existing_rows)
+                    log(f"[CHECKPOINT] Saved progress after {processed} tickers ({written} total rows in {OUTPUT_CSV}).")
+
+                if not stop_event.is_set() and time.monotonic() >= deadline:
+                    stop_event.set()
+                    log(f"[INFO] Reached {MAX_RUNTIME_MINUTES:.0f}-minute budget; finishing in-flight tickers and saving...")
+
+    written = write_output_csv(OUTPUT_CSV, tickers, existing_rows)
+    log(f"Done! Processed {processed} CANADA_AI tickers. Total rows in {OUTPUT_CSV}: {written}.")
 
 
 if __name__ == "__main__":
