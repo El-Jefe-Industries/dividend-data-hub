@@ -1,4 +1,5 @@
 import csv
+import gzip
 import io
 import os
 import re
@@ -11,34 +12,49 @@ import urllib.request
 CUSTOM_CSV = "custom_tickers.csv"
 OUTPUT_CSV = "raw_tickers.csv"
 XCS_TOP_N = 80         # Top N Canadian small-caps by ETF weight
-MIN_US_EXPECTED = 500  # Safety guard: preserve old US list if IWB fails
-MIN_CA_EXPECTED = 100  # Safety guard: preserve old CA list if Canadian feeds fail
+MIN_US_EXPECTED = 500  # Safety guard: preserve old US list if US feeds fail
+MIN_CA_EXPECTED = 100  # Safety guard: preserve old CA list if CA feeds fail
 
-USER_AGENT = "Mozilla/5.0 (compatible; VibeCodePortfolio/1.0)"
+HEADERS = {
+    "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36",
+    "Accept": "text/csv,text/plain,*/*;q=0.8",
+    "Accept-Encoding": "gzip",
+    "Accept-Language": "en-US,en;q=0.9",
+}
 
-# Assembled in pieces so copy-paste never converts URLs into Markdown links
-SOURCES = [
+# Primary + fallback US feeds (tried in order until >= MIN_US_EXPECTED equities load)
+# URLs are assembled in pieces so copy-paste never turns them into Markdown links
+US_SOURCES = [
     {
         "name": "IWB (Russell 1000 US)",
-        "region": "US",
-        "url": "https" + "://www.ishares.com/us/products/239707/ishares-russell-1000-etf/1467271812596.ajax?fileType=csv&fileName=IWB_holdings&dataType=fund",
+        "url": "https" + "://www.ishares.com/us/products/239707/ishares-russell-1000-etf/latest-holdings.csv",
         "top_n": None,
     },
     {
+        "name": "ITOT (US Total Market Top 1000 Backup)",
+        "url": "https" + "://www.ishares.com/us/products/239724/ishares-core-s-p-total-u-s-stock-market-etf/latest-holdings.csv",
+        "top_n": 1000,
+    },
+    {
+        "name": "IVV (S&P 500 Backup)",
+        "url": "https" + "://www.ishares.com/us/products/239726/ishares-core-s-p-500-etf/latest-holdings.csv",
+        "top_n": None,
+    },
+]
+
+CA_SOURCES = [
+    {
         "name": "XIC (S&P/TSX Composite)",
-        "region": "CA",
         "url": "https" + "://www.blackrock.com/ca/investors/en/products/239837/fund/1464253357814.ajax?fileType=csv&fileName=XIC_holdings&dataType=fund",
         "top_n": None,
     },
     {
         "name": "XRE (S&P/TSX REITs)",
-        "region": "CA",
         "url": "https" + "://www.blackrock.com/ca/investors/en/products/239843/fund/1464253357814.ajax?fileType=csv&fileName=XRE_holdings&dataType=fund",
         "top_n": None,
     },
     {
         "name": "XCS (S&P/TSX SmallCap Top 80)",
-        "region": "CA",
         "url": "https" + "://www.blackrock.com/ca/investors/en/products/239852/fund/1464253357814.ajax?fileType=csv&fileName=XCS_holdings&dataType=fund",
         "top_n": XCS_TOP_N,
     },
@@ -51,7 +67,7 @@ NON_EQUITY_CLASSES = {
 
 IGNORE_TICKERS = {
     "", "-", "--", "N/A", "CASH", "USD", "CAD", "EUR", "GBP", "XTSLA",
-    "SPTSE", "MSFUT", "ESH", "ESM", "ESU", "ESZ", "BLK",
+    "SPTSE", "MSFUT", "ESH", "ESM", "ESU", "ESZ",
 }
 
 VALID_TICKER_RE = re.compile(r"^[A-Z]{1,6}(?:[.\-][A-Z]{1,2})?(?:\.(?:TO|V|VN|CN|NE|UN))?$")
@@ -63,10 +79,13 @@ def log(msg):
 
 def fetch_text(url, retries=3):
     for attempt in range(retries):
-        req = urllib.request.Request(url, headers={"User-Agent": USER_AGENT})
+        req = urllib.request.Request(url, headers=HEADERS)
         try:
             with urllib.request.urlopen(req, timeout=30) as resp:
-                return resp.read().decode("utf-8-sig", errors="replace")
+                raw = resp.read()
+                if resp.info().get("Content-Encoding") == "gzip":
+                    raw = gzip.decompress(raw)
+                return raw.decode("utf-8-sig", errors="replace")
         except Exception as exc:
             if attempt < retries - 1:
                 time.sleep(2.0 * (attempt + 1))
@@ -137,7 +156,6 @@ def parse_ishares_csv(csv_text, region, top_n=None):
         if not tk:
             continue
 
-        # Re-allow BlackRock Inc. stock (BLK) when Asset Class is genuinely Equity
         name = (r.get("Name") or "").strip()
         weight = parse_weight(r.get("Weight (%)"))
         exchange = "TSX" if region == "CA" else ""
@@ -182,22 +200,39 @@ def main():
     us_map = {}
     ca_map = {}
 
-    for src in SOURCES:
+    # Load US stocks (tries IWB first, automatically falls back to ITOT / IVV if needed)
+    for src in US_SOURCES:
         try:
             log(f"Downloading {src['name']}...")
             text = fetch_text(src["url"])
-            parsed = parse_ishares_csv(text, src["region"], src["top_n"])
-            target = us_map if src["region"] == "US" else ca_map
+            parsed = parse_ishares_csv(text, "US", src["top_n"])
             added = 0
             for tk, exch, curr, name in parsed:
-                if tk not in target:
-                    target[tk] = (exch, curr, name)
+                if tk not in us_map:
+                    us_map[tk] = (exch, curr, name)
                     added += 1
-            log(f"  -> Parsed {len(parsed)} equities ({added} new unique tickers).")
+            log(f"  -> Parsed {len(parsed)} US equities ({added} new unique tickers).")
+            if len(us_map) >= MIN_US_EXPECTED:
+                break
         except Exception as exc:
             log(f"  [WARN] Failed to load {src['name']}: {exc}")
 
-    # Per-region safety fallback so a single ETF feed outage NEVER wipes out existing tickers
+    # Load Canadian stocks & REITs
+    for src in CA_SOURCES:
+        try:
+            log(f"Downloading {src['name']}...")
+            text = fetch_text(src["url"])
+            parsed = parse_ishares_csv(text, "CA", src["top_n"])
+            added = 0
+            for tk, exch, curr, name in parsed:
+                if tk not in ca_map:
+                    ca_map[tk] = (exch, curr, name)
+                    added += 1
+            log(f"  -> Parsed {len(parsed)} CA equities ({added} new unique tickers).")
+        except Exception as exc:
+            log(f"  [WARN] Failed to load {src['name']}: {exc}")
+
+    # Per-region safety fallback so a single outage never wipes prior tickers
     if os.path.exists(OUTPUT_CSV):
         prev_rows = load_csv_rows(OUTPUT_CSV)
         if len(us_map) < MIN_US_EXPECTED:
@@ -220,7 +255,7 @@ def main():
     combined.update(us_map)
     combined.update(ca_map)
 
-    # Merge custom_tickers.csv LAST so manual additions & currency overrides always win
+    # Merge custom_tickers.csv LAST so manual additions & overrides always win
     custom_rows = load_csv_rows(CUSTOM_CSV)
     for tk, exch, curr, name in custom_rows:
         old_exch, old_curr, old_name = combined.get(tk, ("", "", ""))
