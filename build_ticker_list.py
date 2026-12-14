@@ -2,6 +2,7 @@ import csv
 import gzip
 import json
 import os
+import re
 import time
 import urllib.request
 from datetime import datetime, date
@@ -17,8 +18,10 @@ ROUTE_20F_TO_AI = False
 STALE_FILING_DAYS = 550
 FORCE_RECLASSIFY = os.environ.get("FORCE_RECLASSIFY", "false").strip().lower() == "true"
 
+# Official SEC EDGAR Canadian codes ONLY (A0-A9, B0 = provinces/territories, Z4 = Canada federal)
+# NOTE: Never include "CA" here — in SEC EDGAR, "CA" is California, USA!
 CANADIAN_SEC_CODES = {
-    "A0", "A1", "A2", "A3", "A4", "A5", "A6", "A7", "A8", "A9", "B0", "Z4", "CA",
+    "A0", "A1", "A2", "A3", "A4", "A5", "A6", "A7", "A8", "A9", "B0", "Z4",
 }
 CANADIAN_EXCHANGES = {"TSX", "TSE", "TSXV", "CVE", "NEO", "CSE"}
 TSXV_EXCHANGES = {"TSXV", "CVE"}
@@ -31,6 +34,13 @@ FORM_10K_10Q = {"10-K", "10-Q", "10-KT", "10-K/A", "10-Q/A", "10-KT/A"}
 FORM_40F = {"40-F", "40-F/A"}
 FORM_20F = {"20-F", "20-F/A"}
 FORM_FUND = {"N-CSR", "N-CSRS", "N-CEN", "485BPOS", "N-PORT-P", "N-Q"}
+
+CORP_STOPWORDS = {
+    "INC", "CORP", "CORPORATION", "LTD", "LIMITED", "CO", "COMPANY", "PLC",
+    "LP", "LLC", "GROUP", "HOLDINGS", "HOLDING", "CLASS", "SUB", "VOT",
+    "VOTING", "SUBORDINATE", "NON", "THE", "OF", "AND", "CAN", "TRUST",
+    "UNITS", "UNIT", "SERIES", "A", "B", "C", "I", "II",
+}
 
 
 def log(msg):
@@ -105,7 +115,6 @@ def load_existing_cache(filepath):
 
 
 def load_custom_overrides(filepath):
-    """Loads explicit currency/exchange overrides from custom_tickers.csv."""
     overrides = {}
     if not os.path.exists(filepath):
         return overrides
@@ -184,6 +193,30 @@ def parse_symbol_hints(raw_ticker, raw_exchange):
         exchange = "TSX"
 
     return base, exchange, is_canadian, is_tsxv, is_reit
+
+
+def name_tokens(name):
+    cleaned = re.sub(r"[^A-Z0-9]+", " ", (name or "").upper()).split()
+    return {t for t in cleaned if len(t) >= 2 and t not in CORP_STOPWORDS}
+
+
+def names_loosely_match(raw_name, sec_name):
+    """Prevents Canadian-vs-Canadian ticker collisions (e.g., TSX IAG iA Financial vs NYSE IAG IAMGOLD)."""
+    if not raw_name or not sec_name:
+        return True
+    toks_a = name_tokens(raw_name)
+    toks_b = name_tokens(sec_name)
+    if not toks_a or not toks_b:
+        return True
+    if toks_a & toks_b:
+        return True
+    # Allow 4+ character prefix overlap (e.g., "BROOKF" vs "BROOKFIELD")
+    for a in toks_a:
+        if len(a) >= 4:
+            for b in toks_b:
+                if len(b) >= 4 and (a.startswith(b) or b.startswith(a)):
+                    return True
+    return False
 
 
 def find_in_sec(base_ticker, sec_dir, is_canadian=False):
@@ -283,7 +316,6 @@ def main():
                 row_copy = dict(cached_row)
                 if not row_copy.get("Company_Name") and raw_name:
                     row_copy["Company_Name"] = raw_name
-                # Apply explicit overrides from custom_tickers.csv if present
                 if out_tk in custom_overrides:
                     ov_exch, ov_curr, ov_name = custom_overrides[out_tk]
                     if ov_exch:
@@ -350,6 +382,21 @@ def main():
         sec_name = match["name"]
         sec_exch = match["exchange"]
 
+        # Collision guard 1: TSX ticker matched an SEC company with a completely different name
+        if is_canadian and not names_loosely_match(raw_name, sec_name):
+            output_rows.append({
+                "Ticker": out_ticker,
+                "Exchange": exchange or "TSX",
+                "Currency": raw_curr or "CAD",
+                "Source": "CANADA_AI",
+                "CIK": "",
+                "SEC_Form": f"CA_ONLY (ignored SEC {sec_name[:26]})",
+                "Company_Name": raw_name,
+            })
+            seen_out.add(out_ticker)
+            counts["CANADA_AI"] += 1
+            continue
+
         if cik in sub_cache:
             sub_json = sub_cache[cik]
         else:
@@ -360,7 +407,7 @@ def main():
             except Exception as exc:
                 log(f"[WARN] {out_ticker} (CIK {cik}) submissions fetch failed: {exc}")
                 sub_json = None
-            time.sleep(0.15)  # Stays well under SEC's 10 req/sec limit
+            time.sleep(0.15)
 
         if not sub_json:
             output_rows.append({
@@ -379,7 +426,7 @@ def main():
         form_type, recent_forms = detect_primary_form(sub_json)
         sec_is_ca = is_canadian_sec_filer(sub_json, recent_forms)
 
-        # Collision guard: TSX ticker matched a US company/ETF
+        # Collision guard 2: TSX ticker matched a non-Canadian SEC entity
         if is_canadian and not sec_is_ca:
             output_rows.append({
                 "Ticker": out_ticker,
@@ -403,9 +450,10 @@ def main():
             out_cik = ""
             out_curr = raw_curr or "CAD"
         elif form_type == "20-F":
-            source = "CANADA_AI" if ROUTE_20F_TO_AI else "EDGAR"
-            out_cik = "" if ROUTE_20F_TO_AI else cik
-            out_curr = raw_curr or "USD"
+            use_ai = is_canadian or ROUTE_20F_TO_AI
+            source = "CANADA_AI" if use_ai else "EDGAR"
+            out_cik = "" if use_ai else cik
+            out_curr = raw_curr or ("CAD" if is_canadian else "USD")
         elif form_type == "FUND_ETF":
             source = "SKIP_FUND"
             out_cik = ""
@@ -422,7 +470,7 @@ def main():
             "Source": source,
             "CIK": out_cik,
             "SEC_Form": form_type,
-            "Company_Name": sec_name or raw_name,
+            "Company_Name": (raw_name if (is_canadian and raw_name) else sec_name) or raw_name,
         })
         seen_out.add(out_ticker)
         counts[source] = counts.get(source, 0) + 1
