@@ -141,7 +141,8 @@ def is_fresh(metric_end, anchor_end):
 
 def fetch_company_facts(cik):
     cik_padded = str(cik).strip().zfill(10)
-    url = f"[https://data.sec.gov/api/xbrl/companyfacts/CIK](https://data.sec.gov/api/xbrl/companyfacts/CIK){cik_padded}.json"
+    # Assembled in pieces so copy-paste never turns it into a Markdown link
+    url = "https" + "://data.sec.gov/api/xbrl/companyfacts/CIK" + cik_padded + ".json"
     req = urllib.request.Request(
         url,
         headers={"User-Agent": USER_AGENT, "Accept-Encoding": "gzip"},
@@ -277,7 +278,7 @@ def to_millions(val):
     return round(val / 1_000_000, 2)
 
 
-def process_ticker(row):
+def process_ticker(row, prev_row=None):
     ticker = row["Ticker"].strip()
     exchange = row["Exchange"].strip()
     prefer_curr = row.get("Currency", "USD").strip().upper() or "USD"
@@ -287,6 +288,9 @@ def process_ticker(row):
         facts_json = fetch_company_facts(cik)
     except Exception as exc:
         print(f"[ERROR] {ticker} (CIK {cik}): {exc}", flush=True)
+        # Preserve previous good row if available instead of wiping it
+        if prev_row and prev_row.get("Revenue"):
+            return prev_row
         return {
             "Ticker": ticker, "Exchange": exchange, "Report_Curr": prefer_curr,
             "Period_End": "", "Revenue": "", "Operating_Income": "", "DA": "",
@@ -295,7 +299,6 @@ def process_ticker(row):
             "Last_Updated": date.today().isoformat(), "Flag": f"FETCH_FAILED: {exc}",
         }
 
-    # Anchor period from Revenue or Operating Income
     rev_entries, rev_curr = get_freshest_entries(facts_json, TAGS["Revenue"], prefer_curr)
     rev, rev_end, source_mode = compute_ttm(rev_entries)
 
@@ -439,13 +442,7 @@ def process_ticker(row):
     else:
         flag = "OK"
 
-    print(
-        f"[OK] {ticker} | {report_curr} | {anchor_end} | {flag} | "
-        f"Debt={to_millions(total_debt)} | CurrCash={to_millions(curr_cash_and_sti)} | "
-        f"NC_Mkt={to_millions(nc_mkt)} | NonMkt={to_millions(non_mkt or lt_inv_fallback)} | "
-        f"NetDebt={to_millions(net_debt)}",
-        flush=True,
-    )
+    print(f"[OK] {ticker} | {report_curr} | {anchor_end} | {source_mode} | {flag}", flush=True)
 
     return {
         "Ticker": ticker, "Exchange": exchange, "Report_Curr": report_curr,
@@ -477,8 +474,9 @@ def main():
 
     for row in tickers:
         if row.get("Source", "").strip().upper() == "EDGAR" and row.get("CIK", "").strip():
-            result = process_ticker(row)
-            existing_rows[result["Ticker"]] = result
+            tk = row["Ticker"].strip()
+            result = process_ticker(row, existing_rows.get(tk))
+            existing_rows[tk] = result
             time.sleep(0.15)
 
     with open(OUTPUT_CSV, "w", newline="", encoding="utf-8") as f:
