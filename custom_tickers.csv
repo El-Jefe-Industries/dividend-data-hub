@@ -5,5 +5,5 @@ Ticker,Exchange,Currency
 #   TSX stock:      CSU.TO,TSX,USD
 #   TSXV stock:     TOI.V,TSXV,EUR
 #   Canadian REIT:  REI.UN,TSX,CAD
-TOI.V,TSXV,EUR
+TOI.V,TSXV,EUR,Topicus.com Inc.
 CSU.TO,TSX,USD
