@@ -2,14 +2,19 @@ name: Update Fundamentals (EDGAR + Canada AI)
 
 on:
   schedule:
-    - cron: "0 5 * * 1" # Runs every Sunday at 10 PM MST / 11 PM MDT
+    - cron: "0 5 * * 1" # Every Sunday at 10 PM MST / 11 PM MDT
   workflow_dispatch:
     inputs:
       force_refresh_canada:
-        description: "Force refresh all CANADA_AI tickers (ignores 75-day cooldown)"
+        description: "Force refresh CANADA_AI tickers (ignores cooldown)"
         required: false
         default: false
         type: boolean
+      max_canada_per_run:
+        description: "Max CANADA_AI tickers to process this run (default 40; use 80-100 for initial backfill)"
+        required: false
+        default: "40"
+        type: string
 
 permissions:
   contents: write
@@ -17,7 +22,7 @@ permissions:
 jobs:
   fetch-fundamentals:
     runs-on: ubuntu-latest
-    timeout-minutes: 10 # <-- Safeguard 1: Stops the job after 10 mins if anything stalls
+    timeout-minutes: 30
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
@@ -37,7 +42,8 @@ jobs:
         env:
           GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
           FORCE_REFRESH: ${{ github.event.inputs.force_refresh_canada || 'false' }}
-        run: python -u fetch_canada_ai.py # <-- Safeguard 2: "-u" prints live logs immediately
+          MAX_PER_RUN: ${{ github.event.inputs.max_canada_per_run || '40' }}
+        run: python -u fetch_canada_ai.py
 
       - name: Commit and push fundamentals.csv
         run: |
@@ -45,4 +51,5 @@ jobs:
           git config --global user.email "github-actions[bot]@users.noreply.github.com"
           git add fundamentals.csv
           git diff --staged --quiet || git commit -m "Auto-update fundamentals.csv (EDGAR + Canada AI)"
+          git pull --rebase
           git push
