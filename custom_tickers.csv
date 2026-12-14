@@ -1,9 +1,3 @@
 Ticker,Exchange,Currency,Company_Name
-# Add any individual stocks below (1 per line) and commit—GitHub updates your master list automatically.
-# Formats:
-#   US stock:       BRK.B,,
-#   TSX stock:      CSU.TO,TSX,USD
-#   TSXV stock:     TOI.V,TSXV,EUR
-#   Canadian REIT:  REI.UN,TSX,CAD
 TOI.V,TSXV,EUR,Topicus.com Inc.
 CSU.TO,TSX,USD,Constellation Software Inc.
