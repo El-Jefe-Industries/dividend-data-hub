@@ -21,7 +21,7 @@ Use Google Search to find the most recent Trailing Twelve Months (TTM) financial
 
 STRICT RULES:
 1. UNITS: Every financial figure and share count MUST be in MILLIONS (e.g., $1,250,000,000 -> 1250.0; 21,191,530 shares -> 21.19). Never return raw dollars, thousands, or billions.
-2. REPORTING CURRENCY: Use the company's official financial statement reporting currency (e.g., Constellation Software CSU reports in USD even though it trades on the TSX in CAD; Dollarama DOL and RioCan REI.UN report in CAD). Set report_curr to "USD" or "CAD".
+2. REPORTING CURRENCY: Use the company's official financial statement reporting currency (e.g., CSU reports in USD, TOI.V / Topicus.com reports in EUR, DOL and REI.UN report in CAD). Set report_curr to the 3-letter ISO currency code (e.g., "USD", "CAD", "EUR").
 3. TOTAL CAPEX: Return as a POSITIVE number (millions).
 4. NET INTEREST: Interest Expense minus Interest Income (positive = net interest expense; negative = net interest income).
 5. NET DEBT: Total Debt (short-term + current portion + long-term debt) minus Cash, Cash Equivalents, Marketable Securities (current & non-current), and Non-Marketable Securities. Negative value means Net Cash.
@@ -32,7 +32,7 @@ STRICT RULES:
 RESPONSE_SCHEMA = {
     "type": "object",
     "properties": {
-        "report_curr": {"type": "string", "description": "3-letter reporting currency code: USD or CAD"},
+        "report_curr": {"type": "string", "description": "3-letter reporting currency code (e.g., USD, CAD, EUR)"},
         "period_end": {"type": "string", "description": "End date of latest reporting period in YYYY-MM-DD format"},
         "period_type": {"type": "string", "description": "TTM or FY"},
         "revenue": {"type": ["number", "null"], "description": "Revenue in millions"},
