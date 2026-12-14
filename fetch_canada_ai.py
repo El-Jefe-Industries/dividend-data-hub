@@ -14,10 +14,10 @@ from google.genai import types
 INPUT_CSV = "fundamentals_tickers.csv"
 OUTPUT_CSV = "fundamentals.csv"
 MODEL_ID = "gemini-3.8-flash"
-REFRESH_DAYS = 75               # Skip clean, fresh rows updated within 75 days
+REFRESH_DAYS = 75               # Skip clean, fresh AI rows updated within 75 days
 MAX_STALE_DAYS = 400            # Flag/refresh any period_end older than 400 days
-REQUEST_TIMEOUT_MS = 30 * 1000  # Hard 30-second timeout per API call
-MAX_WORKERS = 5                 # Parallel workers for fast batching
+REQUEST_TIMEOUT_MS = 65 * 1000  # 65-second timeout gives Google Search room to finish
+MAX_WORKERS = 3                 # 3 parallel workers avoids Search grounding 504 bursts
 MAX_PER_RUN = 40                # Cap per weekly run (protects quota & runtime)
 FORCE_REFRESH = os.environ.get("FORCE_REFRESH", "false").strip().lower() == "true"
 
@@ -63,7 +63,6 @@ def log(msg):
 
 
 def is_period_stale(period_end_str):
-    """Returns True if period_end is missing, malformed, or older than MAX_STALE_DAYS."""
     if not period_end_str:
         return True
     try:
@@ -74,13 +73,17 @@ def is_period_stale(period_end_str):
 
 
 def should_skip(existing_row):
-    """Skips recently updated, non-stale OK rows to save API & Search grounding quota."""
+    """Skips recently updated, non-stale OK AI rows to save API & Search grounding quota."""
     if FORCE_REFRESH or not existing_row:
         return False
+    data_source = existing_row.get("Data_Source", "")
     flag = existing_row.get("Flag", "")
     last_upd = existing_row.get("Last_Updated", "")
     period_end = existing_row.get("Period_End", "")
 
+    # Always refresh if the row previously came from EDGAR (e.g., 40-F moved to CANADA_AI)
+    if not data_source.startswith("AI_"):
+        return False
     if not flag.startswith("OK") or not last_upd:
         return False
     if is_period_stale(period_end):
@@ -127,7 +130,6 @@ def validate_data(data, period_end, is_reit, prev_row):
         ("Rev", rev), ("OpInc", op_inc), ("CapEx", capex),
         ("Tax", tax), ("NetDebt", net_debt), ("Shares", shares),
     ]
-    # Canadian IFRS REITs typically don't depreciate investment properties
     if not is_reit:
         checks.insert(2, ("DA", da))
 
@@ -197,6 +199,9 @@ def extract_ticker(client, row, prev_row):
     except Exception as exc:
         elapsed = round(time.time() - t0, 1)
         log(f"[ERROR] {ticker} failed in {elapsed}s: {exc}")
+        # Preserve previous good row if available instead of wiping it
+        if prev_row and prev_row.get("Revenue"):
+            return prev_row
         return {
             "Ticker": ticker, "Exchange": exchange, "Report_Curr": hint_curr,
             "Period_End": "", "Revenue": "", "Operating_Income": "", "DA": "",
@@ -253,7 +258,7 @@ def main():
             timeout=REQUEST_TIMEOUT_MS,
             retry_options=types.HttpRetryOptions(
                 attempts=2,
-                initial_delay=2.0,
+                initial_delay=3.0,
                 http_status_codes=[408, 429, 500, 502, 503, 504],
             ),
         )
@@ -275,7 +280,6 @@ def main():
     with open(INPUT_CSV, "r", newline="", encoding="utf-8") as f:
         tickers = list(csv.DictReader(f))
 
-    # Build batch of eligible CANADA_AI tickers
     to_process = []
     for row in tickers:
         if row.get("Source", "").strip().upper() == "CANADA_AI":
