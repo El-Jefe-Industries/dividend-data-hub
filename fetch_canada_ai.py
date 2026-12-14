@@ -14,9 +14,10 @@ INPUT_CSV = "fundamentals_tickers.csv"
 OUTPUT_CSV = "fundamentals.csv"
 MODEL_ID = "gemini-3.8-flash"
 REFRESH_DAYS = 75  # Skip CANADA_AI tickers already updated cleanly within 75 days
+REQUEST_TIMEOUT_MS = 60 * 1000  # Hard 60-second timeout per API call
 FORCE_REFRESH = os.environ.get("FORCE_REFRESH", "false").strip().lower() == "true"
 
-SYSTEM_INSTRUCTION = """You are a financial data extraction engine for an institutional-grade value investing spreadsheet.
+SYSTEM_INSTRUCTION = """You are a financial data extraction engine for a value investing spreadsheet.
 Use Google Search to find the most recent Trailing Twelve Months (TTM) financial figures (or latest full Fiscal Year if TTM is unavailable) from official earnings releases, investor relations, or reliable financial data summaries.
 
 STRICT RULES:
@@ -52,6 +53,10 @@ RESPONSE_SCHEMA = {
 }
 
 
+def log(msg):
+    print(msg, flush=True)
+
+
 def should_skip(existing_row):
     """Skips recently updated OK rows to save API & Search grounding quota."""
     if FORCE_REFRESH or not existing_row:
@@ -78,6 +83,8 @@ def clean_num(val, force_positive=False):
 
 
 def parse_json_response(text):
+    if not text:
+        raise ValueError("Model returned empty response text")
     cleaned = text.strip()
     if cleaned.startswith("```"):
         cleaned = re.sub(r"^```(?:json)?\s*", "", cleaned)
@@ -106,13 +113,11 @@ def validate_data(data, prev_row):
     if missing:
         flags.append(f"MISSING: {','.join(missing)}")
 
-    # Unit sanity checks (catch raw dollars or thousands-vs-millions mistakes)
     if shares is not None and (shares <= 0 or shares > 20000):
         flags.append("REVIEW: Shares_Units")
     if rev is not None and rev <= 0:
         flags.append("REVIEW: Rev<=0")
 
-    # Compare against previous run to catch sudden 5x unit shifts
     if prev_row and shares is not None:
         prev_shares = clean_num(prev_row.get("Shares_Out"))
         if prev_shares and prev_shares > 0:
@@ -133,10 +138,13 @@ def extract_ticker(client, row, prev_row):
 
     prompt = (
         f"Extract the latest Trailing Twelve Months (TTM) fundamentals for {ticker} "
-        f"(Exchange: {exchange}, trading currency: {hint_curr}).{reit_note} "
-        f"Use today's date ({date.today().isoformat()}) as context to find the most recent quarterly/annual filings. "
+        f"(Exchange: {exchange}, expected reporting currency: {hint_curr}).{reit_note} "
+        f"Today is {date.today().isoformat()}. Find the most recent quarterly/annual results quickly and concisely. "
         f"Return all monetary amounts and shares outstanding in MILLIONS in the company's official reporting currency."
     )
+
+    log(f"[START] {ticker} ({exchange})...")
+    t0 = time.time()
 
     try:
         response = client.models.generate_content(
@@ -144,6 +152,9 @@ def extract_ticker(client, row, prev_row):
             contents=prompt,
             config=types.GenerateContentConfig(
                 system_instruction=SYSTEM_INSTRUCTION,
+                thinking_config=types.ThinkingConfig(
+                    thinking_level=types.ThinkingLevel.LOW,
+                ),
                 tools=[types.Tool(google_search=types.GoogleSearch())],
                 response_mime_type="application/json",
                 response_json_schema=RESPONSE_SCHEMA,
@@ -151,7 +162,8 @@ def extract_ticker(client, row, prev_row):
         )
         raw = parse_json_response(response.text)
     except Exception as exc:
-        print(f"[ERROR] {ticker}: {exc}")
+        elapsed = round(time.time() - t0, 1)
+        log(f"[ERROR] {ticker} failed in {elapsed}s: {exc}")
         return {
             "Ticker": ticker, "Exchange": exchange, "Report_Curr": hint_curr,
             "Period_End": "", "Revenue": "", "Operating_Income": "", "DA": "",
@@ -160,6 +172,7 @@ def extract_ticker(client, row, prev_row):
             "Last_Updated": date.today().isoformat(), "Flag": f"AI_FAILED: {str(exc)[:80]}",
         }
 
+    elapsed = round(time.time() - t0, 1)
     parsed = {
         "revenue": clean_num(raw.get("revenue")),
         "operating_income": clean_num(raw.get("operating_income")),
@@ -177,7 +190,7 @@ def extract_ticker(client, row, prev_row):
     data_source = f"AI_{period_type}" if period_type in ("TTM", "FY") else "AI_TTM"
     flag = validate_data(parsed, prev_row)
 
-    print(f"[OK] {ticker} | {report_curr} | {period_end} | {data_source} | {flag}")
+    log(f"[OK] {ticker} in {elapsed}s | {report_curr} | {period_end} | {data_source} | {flag}")
 
     return {
         "Ticker": ticker,
@@ -202,7 +215,17 @@ def main():
     if not os.environ.get("GEMINI_API_KEY"):
         raise RuntimeError("Missing GEMINI_API_KEY environment variable.")
 
-    client = genai.Client()
+    # Hard 60s timeout + max 2 attempts so a single call can never hang the workflow
+    client = genai.Client(
+        http_options=types.HttpOptions(
+            timeout=REQUEST_TIMEOUT_MS,
+            retry_options=types.HttpRetryOptions(
+                attempts=2,
+                initial_delay=2.0,
+                http_status_codes=[408, 429, 500, 502, 503, 504],
+            ),
+        )
+    )
 
     fieldnames = [
         "Ticker", "Exchange", "Report_Curr", "Period_End",
@@ -226,12 +249,12 @@ def main():
             tk = row["Ticker"].strip()
             prev = existing_rows.get(tk)
             if should_skip(prev):
-                print(f"[SKIP] {tk} (updated {prev.get('Last_Updated')}, within {REFRESH_DAYS}d)")
+                log(f"[SKIP] {tk} (updated {prev.get('Last_Updated')}, within {REFRESH_DAYS}d)")
                 continue
             result = extract_ticker(client, row, prev)
             existing_rows[tk] = result
             processed += 1
-            time.sleep(1.0)  # Gentle pacing between API calls
+            time.sleep(1.0)
 
     with open(OUTPUT_CSV, "w", newline="", encoding="utf-8") as f:
         writer = csv.DictWriter(f, fieldnames=fieldnames)
@@ -241,7 +264,7 @@ def main():
             if tk in existing_rows:
                 writer.writerow(existing_rows[tk])
 
-    print(f"Done! Processed {processed} CANADA_AI tickers. Total rows in {OUTPUT_CSV}: {len(existing_rows)}.")
+    log(f"Done! Processed {processed} CANADA_AI tickers. Total rows in {OUTPUT_CSV}: {len(existing_rows)}.")
 
 
 if __name__ == "__main__":
