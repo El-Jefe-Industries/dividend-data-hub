@@ -10,6 +10,7 @@ from datetime import datetime, date
 # CONFIGURATION
 # ==============================================================================
 INPUT_CSV = "raw_tickers.csv"
+CUSTOM_CSV = "custom_tickers.csv"
 OUTPUT_CSV = "fundamentals_tickers.csv"
 USER_AGENT = "VibeCodePortfolio japejs@gmail.com"
 ROUTE_20F_TO_AI = False
@@ -36,7 +37,7 @@ def log(msg):
     print(msg, flush=True)
 
 
-def fetch_json(url, retries=2):
+def fetch_json(url, retries=3):
     for attempt in range(retries):
         req = urllib.request.Request(
             url,
@@ -50,7 +51,7 @@ def fetch_json(url, retries=2):
                 return json.loads(raw.decode("utf-8"))
         except Exception as exc:
             if attempt < retries - 1:
-                time.sleep(2.0)
+                time.sleep(2.0 * (attempt + 1))
                 continue
             raise exc
 
@@ -90,7 +91,6 @@ def load_sec_directory():
 
 
 def load_existing_cache(filepath):
-    """Loads previously classified rows so adding 1 new ticker skips 1,300 SEC calls."""
     if FORCE_RECLASSIFY or not os.path.exists(filepath):
         return {}
     cache = {}
@@ -102,6 +102,28 @@ def load_existing_cache(filepath):
                 cache[tk] = r
     log(f"Loaded {len(cache)} cached classifications from {filepath}.")
     return cache
+
+
+def load_custom_overrides(filepath):
+    """Loads explicit currency/exchange overrides from custom_tickers.csv."""
+    overrides = {}
+    if not os.path.exists(filepath):
+        return overrides
+    with open(filepath, "r", newline="", encoding="utf-8-sig") as f:
+        for idx, parts in enumerate(csv.reader(f)):
+            if not parts:
+                continue
+            first = parts[0].strip()
+            if not first or first.startswith("#"):
+                continue
+            if idx == 0 and first.lower() in {"ticker", "symbol", "stock"}:
+                continue
+            tk = first.upper()
+            exch = parts[1].strip().upper() if len(parts) > 1 else ""
+            curr = parts[2].strip().upper() if len(parts) > 2 else ""
+            name = parts[3].strip() if len(parts) > 3 else ""
+            overrides[tk] = (exch, curr, name)
+    return overrides
 
 
 def parse_raw_tickers(filepath):
@@ -121,10 +143,11 @@ def parse_raw_tickers(filepath):
             raw_ticker = first.upper()
             raw_exchange = parts[1].strip().upper() if len(parts) > 1 else ""
             raw_currency = parts[2].strip().upper() if len(parts) > 2 else ""
+            raw_name = parts[3].strip() if len(parts) > 3 else ""
             if raw_ticker in seen:
                 continue
             seen.add(raw_ticker)
-            rows.append((raw_ticker, raw_exchange, raw_currency))
+            rows.append((raw_ticker, raw_exchange, raw_currency, raw_name))
     return rows
 
 
@@ -164,7 +187,6 @@ def parse_symbol_hints(raw_ticker, raw_exchange):
 
 
 def find_in_sec(base_ticker, sec_dir, is_canadian=False):
-    """Matches exact ticker, dot-to-hyphen (BRK.B -> BRK-B), or iShares no-dot (BRKB -> BRK.B)."""
     if base_ticker in sec_dir:
         return sec_dir[base_ticker], base_ticker
 
@@ -173,7 +195,6 @@ def find_in_sec(base_ticker, sec_dir, is_canadian=False):
         if hy in sec_dir:
             return sec_dir[hy], base_ticker
 
-    # Handle iShares US dual-class tickers without dots (e.g., BRKB -> BRK-B, BFB -> BF-B, HEIA -> HEI-A)
     if not is_canadian and "." not in base_ticker and "-" not in base_ticker:
         if len(base_ticker) >= 3 and base_ticker[-1] in {"A", "B", "C"}:
             hy = f"{base_ticker[:-1]}-{base_ticker[-1]}"
@@ -233,8 +254,8 @@ def detect_primary_form(sub_json):
 def main():
     raw_rows = parse_raw_tickers(INPUT_CSV)
     cache = load_existing_cache(OUTPUT_CSV)
+    custom_overrides = load_custom_overrides(CUSTOM_CSV)
 
-    # Check if we actually have any uncached tickers before downloading SEC directory
     need_lookup = []
     for r in raw_rows:
         tk = r[0]
@@ -251,8 +272,7 @@ def main():
     counts = {"EDGAR": 0, "CANADA_AI": 0, "SKIP_FUND": 0, "REVIEW": 0}
     api_calls = 0
 
-    for i, (raw_ticker, raw_exch, raw_curr) in enumerate(raw_rows, start=1):
-        # Reuse cached row if already classified (and apply any manual currency override from custom_tickers.csv)
+    for i, (raw_ticker, raw_exch, raw_curr, raw_name) in enumerate(raw_rows, start=1):
         cached_row = cache.get(raw_ticker)
         if not cached_row and len(raw_ticker) >= 3 and "." not in raw_ticker and raw_ticker[-1] in {"A", "B", "C"}:
             cached_row = cache.get(f"{raw_ticker[:-1]}.{raw_ticker[-1]}")
@@ -261,10 +281,17 @@ def main():
             out_tk = cached_row["Ticker"]
             if out_tk not in seen_out:
                 row_copy = dict(cached_row)
-                if raw_curr:
-                    row_copy["Currency"] = raw_curr
-                if raw_exch:
-                    row_copy["Exchange"] = raw_exch
+                if not row_copy.get("Company_Name") and raw_name:
+                    row_copy["Company_Name"] = raw_name
+                # Apply explicit overrides from custom_tickers.csv if present
+                if out_tk in custom_overrides:
+                    ov_exch, ov_curr, ov_name = custom_overrides[out_tk]
+                    if ov_exch:
+                        row_copy["Exchange"] = ov_exch
+                    if ov_curr:
+                        row_copy["Currency"] = ov_curr
+                    if ov_name:
+                        row_copy["Company_Name"] = ov_name
                 output_rows.append(row_copy)
                 seen_out.add(out_tk)
                 counts[row_copy["Source"]] = counts.get(row_copy["Source"], 0) + 1
@@ -281,7 +308,7 @@ def main():
                     "Source": "CANADA_AI",
                     "CIK": "",
                     "SEC_Form": "CA_REIT" if is_reit else "CA_TSXV",
-                    "Company_Name": "",
+                    "Company_Name": raw_name,
                 })
                 seen_out.add(raw_ticker)
                 counts["CANADA_AI"] += 1
@@ -302,7 +329,7 @@ def main():
                     "Source": "CANADA_AI",
                     "CIK": "",
                     "SEC_Form": "CA_ONLY",
-                    "Company_Name": "",
+                    "Company_Name": raw_name,
                 })
                 counts["CANADA_AI"] += 1
             else:
@@ -313,7 +340,7 @@ def main():
                     "Source": "REVIEW",
                     "CIK": "",
                     "SEC_Form": "NOT_FOUND_IN_SEC",
-                    "Company_Name": "",
+                    "Company_Name": raw_name,
                 })
                 counts["REVIEW"] += 1
             seen_out.add(out_ticker)
@@ -333,7 +360,7 @@ def main():
             except Exception as exc:
                 log(f"[WARN] {out_ticker} (CIK {cik}) submissions fetch failed: {exc}")
                 sub_json = None
-            time.sleep(0.15)
+            time.sleep(0.15)  # Stays well under SEC's 10 req/sec limit
 
         if not sub_json:
             output_rows.append({
@@ -343,7 +370,7 @@ def main():
                 "Source": "REVIEW",
                 "CIK": cik,
                 "SEC_Form": "SUBMISSIONS_ERROR",
-                "Company_Name": sec_name,
+                "Company_Name": raw_name or sec_name,
             })
             seen_out.add(out_ticker)
             counts["REVIEW"] += 1
@@ -352,6 +379,7 @@ def main():
         form_type, recent_forms = detect_primary_form(sub_json)
         sec_is_ca = is_canadian_sec_filer(sub_json, recent_forms)
 
+        # Collision guard: TSX ticker matched a US company/ETF
         if is_canadian and not sec_is_ca:
             output_rows.append({
                 "Ticker": out_ticker,
@@ -360,7 +388,7 @@ def main():
                 "Source": "CANADA_AI",
                 "CIK": "",
                 "SEC_Form": f"CA_ONLY (ignored US {sec_name[:28]})",
-                "Company_Name": "",
+                "Company_Name": raw_name,
             })
             seen_out.add(out_ticker)
             counts["CANADA_AI"] += 1
@@ -394,7 +422,7 @@ def main():
             "Source": source,
             "CIK": out_cik,
             "SEC_Form": form_type,
-            "Company_Name": sec_name,
+            "Company_Name": sec_name or raw_name,
         })
         seen_out.add(out_ticker)
         counts[source] = counts.get(source, 0) + 1
