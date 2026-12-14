@@ -31,13 +31,13 @@ jobs:
         run: pip install --upgrade google-genai
 
       - name: Run SEC EDGAR fetcher
-        run: python fetch_edgar.py
+        run: python -u fetch_edgar.py
 
       - name: Run Canada AI extractor
         env:
           GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
           FORCE_REFRESH: ${{ github.event.inputs.force_refresh_canada || 'false' }}
-        run: python fetch_canada_ai.py
+        run: python -u fetch_canada_ai.py # <-- Safeguard 2: "-u" prints live logs immediately
 
       - name: Commit and push fundamentals.csv
         run: |
