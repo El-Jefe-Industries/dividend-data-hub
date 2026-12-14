@@ -1,0 +1,31 @@
+name: Build Master Ticker List (CIK + Form Classifier)
+
+on:
+  workflow_dispatch: # Manual "Run workflow" button only
+
+permissions:
+  contents: write
+
+jobs:
+  classify-tickers:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+
+      - name: Classify tickers and build fundamentals_tickers.csv
+        run: python -u build_ticker_list.py
+
+      - name: Commit and push fundamentals_tickers.csv
+        run: |
+          git config --global user.name "github-actions[bot]"
+          git config --global user.email "github-actions[bot]@users.noreply.github.com"
+          git add fundamentals_tickers.csv
+          git diff --staged --quiet || git commit -m "Auto-classify tickers and generate fundamentals_tickers.csv"
+          git push
