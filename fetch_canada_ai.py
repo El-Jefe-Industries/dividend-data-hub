@@ -1,0 +1,248 @@
+import csv
+import json
+import os
+import re
+import time
+from datetime import datetime, date
+from google import genai
+from google.genai import types
+
+# ==============================================================================
+# CONFIGURATION
+# ==============================================================================
+INPUT_CSV = "fundamentals_tickers.csv"
+OUTPUT_CSV = "fundamentals.csv"
+MODEL_ID = "gemini-3.8-flash"
+REFRESH_DAYS = 75  # Skip CANADA_AI tickers already updated cleanly within 75 days
+FORCE_REFRESH = os.environ.get("FORCE_REFRESH", "false").strip().lower() == "true"
+
+SYSTEM_INSTRUCTION = """You are a financial data extraction engine for an institutional-grade value investing spreadsheet.
+Use Google Search to find the most recent Trailing Twelve Months (TTM) financial figures (or latest full Fiscal Year if TTM is unavailable) from official earnings releases, investor relations, or reliable financial data summaries.
+
+STRICT RULES:
+1. UNITS: Every financial figure and share count MUST be in MILLIONS (e.g., $1,250,000,000 -> 1250.0; 21,191,530 shares -> 21.19). Never return raw dollars, thousands, or billions.
+2. REPORTING CURRENCY: Use the company's official financial statement reporting currency (e.g., Constellation Software CSU reports in USD even though it trades on the TSX in CAD; Dollarama DOL and RioCan REI.UN report in CAD). Set report_curr to "USD" or "CAD".
+3. TOTAL CAPEX: Return as a POSITIVE number (millions).
+4. NET INTEREST: Interest Expense minus Interest Income (positive = net interest expense; negative = net interest income).
+5. NET DEBT: Total Debt (short-term + current portion + long-term debt) minus Cash, Cash Equivalents, Marketable Securities (current & non-current), and Non-Marketable Securities. Negative value means Net Cash.
+6. REITS (e.g., tickers ending in .UN): For operating_income, use Net Operating Income (NOI) or Operating Income EXCLUDING non-cash fair value gains/losses on investment properties. For total_capex, use capital expenditures / additions to investment properties (excluding major property acquisitions if broken out).
+7. MISSING DATA: If a metric cannot be verified reliably, return null rather than guessing.
+"""
+
+RESPONSE_SCHEMA = {
+    "type": "object",
+    "properties": {
+        "report_curr": {"type": "string", "description": "3-letter reporting currency code: USD or CAD"},
+        "period_end": {"type": "string", "description": "End date of latest reporting period in YYYY-MM-DD format"},
+        "period_type": {"type": "string", "description": "TTM or FY"},
+        "revenue": {"type": ["number", "null"], "description": "Revenue in millions"},
+        "operating_income": {"type": ["number", "null"], "description": "Operating income (or NOI for REITs) in millions"},
+        "da": {"type": ["number", "null"], "description": "Depreciation and amortization in millions"},
+        "total_capex": {"type": ["number", "null"], "description": "Total capital expenditures in millions (positive)"},
+        "net_interest": {"type": ["number", "null"], "description": "Net interest expense (positive) or income (negative) in millions"},
+        "income_tax": {"type": ["number", "null"], "description": "Income tax expense in millions"},
+        "net_debt": {"type": ["number", "null"], "description": "Total debt minus cash and securities in millions (negative = net cash)"},
+        "shares_out": {"type": ["number", "null"], "description": "Diluted shares or units outstanding in millions"},
+    },
+    "required": [
+        "report_curr", "period_end", "period_type", "revenue",
+        "operating_income", "da", "total_capex", "net_interest",
+        "income_tax", "net_debt", "shares_out",
+    ],
+}
+
+
+def should_skip(existing_row):
+    """Skips recently updated OK rows to save API & Search grounding quota."""
+    if FORCE_REFRESH or not existing_row:
+        return False
+    flag = existing_row.get("Flag", "")
+    last_upd = existing_row.get("Last_Updated", "")
+    if not flag.startswith("OK") or not last_upd:
+        return False
+    try:
+        age = (date.today() - datetime.strptime(last_upd, "%Y-%m-%d").date()).days
+        return age < REFRESH_DAYS
+    except ValueError:
+        return False
+
+
+def clean_num(val, force_positive=False):
+    if val is None or val == "":
+        return None
+    try:
+        num = round(float(val), 2)
+        return abs(num) if force_positive else num
+    except (ValueError, TypeError):
+        return None
+
+
+def parse_json_response(text):
+    cleaned = text.strip()
+    if cleaned.startswith("```"):
+        cleaned = re.sub(r"^```(?:json)?\s*", "", cleaned)
+        cleaned = re.sub(r"\s*```$", "", cleaned)
+    return json.loads(cleaned)
+
+
+def validate_data(data, prev_row):
+    flags = []
+
+    rev = data["revenue"]
+    op_inc = data["operating_income"]
+    da = data["da"]
+    capex = data["total_capex"]
+    tax = data["income_tax"]
+    net_debt = data["net_debt"]
+    shares = data["shares_out"]
+
+    missing = [
+        name for name, val in [
+            ("Rev", rev), ("OpInc", op_inc), ("DA", da),
+            ("CapEx", capex), ("Tax", tax), ("NetDebt", net_debt), ("Shares", shares),
+        ]
+        if val is None
+    ]
+    if missing:
+        flags.append(f"MISSING: {','.join(missing)}")
+
+    # Unit sanity checks (catch raw dollars or thousands-vs-millions mistakes)
+    if shares is not None and (shares <= 0 or shares > 20000):
+        flags.append("REVIEW: Shares_Units")
+    if rev is not None and rev <= 0:
+        flags.append("REVIEW: Rev<=0")
+
+    # Compare against previous run to catch sudden 5x unit shifts
+    if prev_row and shares is not None:
+        prev_shares = clean_num(prev_row.get("Shares_Out"))
+        if prev_shares and prev_shares > 0:
+            ratio = shares / prev_shares
+            if ratio > 5.0 or ratio < 0.2:
+                flags.append("REVIEW: Shares_Jump")
+
+    return " | ".join(flags) if flags else "OK"
+
+
+def extract_ticker(client, row, prev_row):
+    ticker = row["Ticker"].strip()
+    exchange = row["Exchange"].strip()
+    hint_curr = row.get("Currency", "CAD").strip().upper() or "CAD"
+
+    is_reit = ticker.upper().endswith(".UN")
+    reit_note = " Note: This is a Canadian REIT—exclude non-cash fair value property adjustments from operating income." if is_reit else ""
+
+    prompt = (
+        f"Extract the latest Trailing Twelve Months (TTM) fundamentals for {ticker} "
+        f"(Exchange: {exchange}, trading currency: {hint_curr}).{reit_note} "
+        f"Use today's date ({date.today().isoformat()}) as context to find the most recent quarterly/annual filings. "
+        f"Return all monetary amounts and shares outstanding in MILLIONS in the company's official reporting currency."
+    )
+
+    try:
+        response = client.models.generate_content(
+            model=MODEL_ID,
+            contents=prompt,
+            config=types.GenerateContentConfig(
+                system_instruction=SYSTEM_INSTRUCTION,
+                tools=[types.Tool(google_search=types.GoogleSearch())],
+                response_mime_type="application/json",
+                response_json_schema=RESPONSE_SCHEMA,
+            ),
+        )
+        raw = parse_json_response(response.text)
+    except Exception as exc:
+        print(f"[ERROR] {ticker}: {exc}")
+        return {
+            "Ticker": ticker, "Exchange": exchange, "Report_Curr": hint_curr,
+            "Period_End": "", "Revenue": "", "Operating_Income": "", "DA": "",
+            "Total_CapEx": "", "Net_Interest": "", "Income_Tax": "", "Net_Debt": "",
+            "Shares_Out": "", "Data_Source": "AI_ERROR",
+            "Last_Updated": date.today().isoformat(), "Flag": f"AI_FAILED: {str(exc)[:80]}",
+        }
+
+    parsed = {
+        "revenue": clean_num(raw.get("revenue")),
+        "operating_income": clean_num(raw.get("operating_income")),
+        "da": clean_num(raw.get("da")),
+        "total_capex": clean_num(raw.get("total_capex"), force_positive=True),
+        "net_interest": clean_num(raw.get("net_interest")),
+        "income_tax": clean_num(raw.get("income_tax")),
+        "net_debt": clean_num(raw.get("net_debt")),
+        "shares_out": clean_num(raw.get("shares_out")),
+    }
+
+    report_curr = (raw.get("report_curr") or hint_curr).strip().upper()
+    period_end = (raw.get("period_end") or "").strip()
+    period_type = (raw.get("period_type") or "TTM").strip().upper()
+    data_source = f"AI_{period_type}" if period_type in ("TTM", "FY") else "AI_TTM"
+    flag = validate_data(parsed, prev_row)
+
+    print(f"[OK] {ticker} | {report_curr} | {period_end} | {data_source} | {flag}")
+
+    return {
+        "Ticker": ticker,
+        "Exchange": exchange,
+        "Report_Curr": report_curr,
+        "Period_End": period_end,
+        "Revenue": "" if parsed["revenue"] is None else parsed["revenue"],
+        "Operating_Income": "" if parsed["operating_income"] is None else parsed["operating_income"],
+        "DA": "" if parsed["da"] is None else parsed["da"],
+        "Total_CapEx": "" if parsed["total_capex"] is None else parsed["total_capex"],
+        "Net_Interest": "" if parsed["net_interest"] is None else parsed["net_interest"],
+        "Income_Tax": "" if parsed["income_tax"] is None else parsed["income_tax"],
+        "Net_Debt": "" if parsed["net_debt"] is None else parsed["net_debt"],
+        "Shares_Out": "" if parsed["shares_out"] is None else parsed["shares_out"],
+        "Data_Source": data_source,
+        "Last_Updated": date.today().isoformat(),
+        "Flag": flag,
+    }
+
+
+def main():
+    if not os.environ.get("GEMINI_API_KEY"):
+        raise RuntimeError("Missing GEMINI_API_KEY environment variable.")
+
+    client = genai.Client()
+
+    fieldnames = [
+        "Ticker", "Exchange", "Report_Curr", "Period_End",
+        "Revenue", "Operating_Income", "DA", "Total_CapEx",
+        "Net_Interest", "Income_Tax", "Net_Debt", "Shares_Out",
+        "Data_Source", "Last_Updated", "Flag",
+    ]
+
+    existing_rows = {}
+    if os.path.exists(OUTPUT_CSV):
+        with open(OUTPUT_CSV, "r", newline="", encoding="utf-8") as f:
+            for r in csv.DictReader(f):
+                existing_rows[r["Ticker"]] = r
+
+    with open(INPUT_CSV, "r", newline="", encoding="utf-8") as f:
+        tickers = list(csv.DictReader(f))
+
+    processed = 0
+    for row in tickers:
+        if row.get("Source", "").strip().upper() == "CANADA_AI":
+            tk = row["Ticker"].strip()
+            prev = existing_rows.get(tk)
+            if should_skip(prev):
+                print(f"[SKIP] {tk} (updated {prev.get('Last_Updated')}, within {REFRESH_DAYS}d)")
+                continue
+            result = extract_ticker(client, row, prev)
+            existing_rows[tk] = result
+            processed += 1
+            time.sleep(1.0)  # Gentle pacing between API calls
+
+    with open(OUTPUT_CSV, "w", newline="", encoding="utf-8") as f:
+        writer = csv.DictWriter(f, fieldnames=fieldnames)
+        writer.writeheader()
+        for t in tickers:
+            tk = t["Ticker"].strip()
+            if tk in existing_rows:
+                writer.writerow(existing_rows[tk])
+
+    print(f"Done! Processed {processed} CANADA_AI tickers. Total rows in {OUTPUT_CSV}: {len(existing_rows)}.")
+
+
+if __name__ == "__main__":
+    main()
