@@ -14,25 +14,26 @@ from google.genai import types
 INPUT_CSV = "fundamentals_tickers.csv"
 OUTPUT_CSV = "fundamentals.csv"
 MODEL_ID = "gemini-3.8-flash"
-REFRESH_DAYS = 75               # Skip clean, fresh AI rows updated within 75 days
+REFRESH_DAYS = 75               # Cooldown for clean OK rows
+PARTIAL_REFRESH_DAYS = 30       # Cooldown for fresh rows with expected MISSING fields (e.g., banks/insurers)
 MAX_STALE_DAYS = 400            # Flag/refresh any period_end older than 400 days
-REQUEST_TIMEOUT_MS = 65 * 1000  # 65-second timeout gives Google Search room to finish
+REQUEST_TIMEOUT_MS = 65 * 1000  # 65s per-request timeout (SDK expects milliseconds)
 MAX_WORKERS = 3                 # 3 parallel workers avoids Search grounding 504 bursts
-MAX_PER_RUN = 40                # Cap per weekly run (protects quota & runtime)
+MAX_PER_RUN = int(os.environ.get("MAX_PER_RUN", "40") or "40")
 FORCE_REFRESH = os.environ.get("FORCE_REFRESH", "false").strip().lower() == "true"
 
 SYSTEM_INSTRUCTION = """You are a financial data extraction engine for a value investing spreadsheet.
 Use Google Search to find the most recent Trailing Twelve Months (TTM) financial figures (or latest full Fiscal Year ONLY if recent quarterly TTM data is unavailable) from official earnings releases, SEDAR+/investor relations, or reliable financial data summaries.
 
 STRICT RULES:
-1. RECENCY: Always prioritize the most recent quarterly results and TTM totals. Never return outdated 2023 or 2024 figures if newer 2025/2026 filings exist.
+1. RECENCY: Always prioritize the most recent quarterly results and TTM totals. Never return outdated figures if newer filings exist.
 2. UNITS: Every financial figure and share count MUST be in MILLIONS (e.g., $1,250,000,000 -> 1250.0; 21,191,530 shares -> 21.19). Never return raw dollars, thousands, or billions.
 3. REPORTING CURRENCY: Use the company's official financial statement reporting currency (e.g., CSU reports in USD, TOI.V / Topicus.com reports in EUR, DOL and REI.UN report in CAD). Set report_curr to the 3-letter ISO currency code (e.g., "USD", "CAD", "EUR").
 4. TOTAL CAPEX: Return as a POSITIVE number (millions).
 5. NET INTEREST: Interest Expense minus Interest Income (positive = net interest expense; negative = net interest income).
 6. NET DEBT: Total Debt (short-term + current portion + long-term debt) minus Cash, Cash Equivalents, Marketable Securities (current & non-current), and Non-Marketable Securities. Negative value means Net Cash.
 7. REITS (e.g., tickers ending in .UN): For operating_income, use Net Operating Income (NOI) or Operating Income EXCLUDING non-cash fair value gains/losses on investment properties. For total_capex, use sustaining/maintenance capital expenditures, leasing costs, or capital additions to income-producing properties (excluding major property acquisitions). For IFRS REITs that do not record depreciation on investment properties, return null for da.
-8. MISSING DATA: If a metric cannot be verified reliably, return null rather than guessing.
+8. MISSING DATA: If a metric cannot be verified reliably (or does not apply to a bank/insurer), return null rather than guessing.
 """
 
 RESPONSE_SCHEMA = {
@@ -72,27 +73,51 @@ def is_period_stale(period_end_str):
         return True
 
 
+def parse_last_updated(row):
+    if not row or not row.get("Last_Updated"):
+        return date(1970, 1, 1)
+    try:
+        return datetime.strptime(row["Last_Updated"].strip(), "%Y-%m-%d").date()
+    except ValueError:
+        return date(1970, 1, 1)
+
+
 def should_skip(existing_row):
-    """Skips recently updated, non-stale OK AI rows to save API & Search grounding quota."""
+    """Skips recently updated, non-stale AI rows (including partial bank/insurer rows)."""
     if FORCE_REFRESH or not existing_row:
         return False
+
     data_source = existing_row.get("Data_Source", "")
     flag = existing_row.get("Flag", "")
-    last_upd = existing_row.get("Last_Updated", "")
     period_end = existing_row.get("Period_End", "")
 
-    # Always refresh if the row previously came from EDGAR (e.g., 40-F moved to CANADA_AI)
-    if not data_source.startswith("AI_"):
+    # Always upgrade rows moved off EDGAR or failed previously
+    if not data_source.startswith("AI_") or data_source == "AI_ERROR":
         return False
-    if not flag.startswith("OK") or not last_upd:
+    if is_period_stale(period_end) or "STALE_PERIOD" in flag or "REVIEW:" in flag:
         return False
-    if is_period_stale(period_end):
-        return False
-    try:
-        age = (date.today() - datetime.strptime(last_upd, "%Y-%m-%d").date()).days
+
+    age = (date.today() - parse_last_updated(existing_row)).days
+    if flag.startswith("OK"):
         return age < REFRESH_DAYS
-    except ValueError:
-        return False
+
+    # Prevent infinite weekly retries on banks/insurers that naturally lack CapEx/NetDebt
+    if flag.startswith("MISSING:") and (existing_row.get("Revenue") or existing_row.get("Operating_Income")):
+        return age < PARTIAL_REFRESH_DAYS
+
+    return False
+
+
+def queue_priority(prev_row):
+    """Fair rotation: 0 = brand new, 1 = error/stale/EDGAR-moved, 2 = routine refresh (oldest first)."""
+    if not prev_row or not prev_row.get("Period_End"):
+        return (0, date(1970, 1, 1))
+    src = prev_row.get("Data_Source", "")
+    flag = prev_row.get("Flag", "")
+    last_upd = parse_last_updated(prev_row)
+    if not src.startswith("AI_") or src == "AI_ERROR" or "STALE_PERIOD" in flag or "REVIEW:" in flag:
+        return (1, last_upd)
+    return (2, last_upd)
 
 
 def clean_num(val, force_positive=False):
@@ -118,20 +143,16 @@ def parse_json_response(text):
 def validate_data(data, period_end, is_reit, prev_row):
     flags = []
 
-    rev = data["revenue"]
-    op_inc = data["operating_income"]
-    da = data["da"]
-    capex = data["total_capex"]
-    tax = data["income_tax"]
-    net_debt = data["net_debt"]
-    shares = data["shares_out"]
-
     checks = [
-        ("Rev", rev), ("OpInc", op_inc), ("CapEx", capex),
-        ("Tax", tax), ("NetDebt", net_debt), ("Shares", shares),
+        ("Rev", data["revenue"]),
+        ("OpInc", data["operating_income"]),
+        ("CapEx", data["total_capex"]),
+        ("Tax", data["income_tax"]),
+        ("NetDebt", data["net_debt"]),
+        ("Shares", data["shares_out"]),
     ]
     if not is_reit:
-        checks.insert(2, ("DA", da))
+        checks.insert(2, ("DA", data["da"]))
 
     missing = [name for name, val in checks if val is None]
     if missing:
@@ -140,7 +161,9 @@ def validate_data(data, period_end, is_reit, prev_row):
     if is_period_stale(period_end):
         flags.append("REVIEW: STALE_PERIOD")
 
-    if shares is not None and (shares <= 0 or shares > 20000):
+    shares = data["shares_out"]
+    rev = data["revenue"]
+    if shares is not None and (shares <= 0 or shares > 50000):
         flags.append("REVIEW: Shares_Units")
     if rev is not None and rev <= 0:
         flags.append("REVIEW: Rev<=0")
@@ -155,14 +178,19 @@ def validate_data(data, period_end, is_reit, prev_row):
     return " | ".join(flags) if flags else "OK"
 
 
-def extract_ticker(client, row, prev_row):
+def extract_ticker(client, row, prev_row, stagger_idx=0):
+    if stagger_idx < MAX_WORKERS:
+        time.sleep(0.4 * stagger_idx)
+
     ticker = row["Ticker"].strip()
     exchange = row["Exchange"].strip()
     hint_curr = row.get("Currency", "CAD").strip().upper() or "CAD"
+    company_name = (row.get("Company_Name") or "").strip()
     today = date.today()
     curr_year = today.year
 
     is_reit = ticker.upper().endswith(".UN")
+    name_label = f" — {company_name}" if company_name else ""
     reit_note = (
         " Note: This is a Canadian REIT—use NOI (excluding non-cash fair value property adjustments) for operating_income, "
         "and sustaining/maintenance CapEx or capital additions to income properties (excluding major acquisitions) for total_capex."
@@ -170,7 +198,7 @@ def extract_ticker(client, row, prev_row):
     )
 
     prompt = (
-        f"Extract the latest Trailing Twelve Months (TTM) fundamentals for {ticker} "
+        f"Extract the latest Trailing Twelve Months (TTM) fundamentals for {ticker}{name_label} "
         f"(Exchange: {exchange}, expected reporting currency: {hint_curr}).{reit_note} "
         f"Today is {today.isoformat()}. Search specifically for the most recent {curr_year} quarterly earnings "
         f"(Q1/Q2/Q3/Q4 {curr_year}) and {curr_year} TTM results first; only fall back to FY{curr_year - 1} if {curr_year} "
@@ -178,7 +206,7 @@ def extract_ticker(client, row, prev_row):
         f"Return all monetary amounts and shares outstanding in MILLIONS in the company's official reporting currency."
     )
 
-    log(f"[START] {ticker} ({exchange})...")
+    log(f"[START] {ticker}{name_label} ({exchange})...")
     t0 = time.time()
 
     try:
@@ -199,8 +227,7 @@ def extract_ticker(client, row, prev_row):
     except Exception as exc:
         elapsed = round(time.time() - t0, 1)
         log(f"[ERROR] {ticker} failed in {elapsed}s: {exc}")
-        # Preserve previous good row if available instead of wiping it
-        if prev_row and prev_row.get("Revenue"):
+        if prev_row and prev_row.get("Period_End"):
             return prev_row
         return {
             "Ticker": ticker, "Exchange": exchange, "Report_Curr": hint_curr,
@@ -281,25 +308,32 @@ def main():
         tickers = list(csv.DictReader(f))
 
     to_process = []
+    skipped = 0
     for row in tickers:
         if row.get("Source", "").strip().upper() == "CANADA_AI":
             tk = row["Ticker"].strip()
             prev = existing_rows.get(tk)
             if should_skip(prev):
-                log(f"[SKIP] {tk} (updated {prev.get('Last_Updated')}, period {prev.get('Period_End')})")
+                skipped += 1
                 continue
             to_process.append((row, prev))
 
-    if len(to_process) > MAX_PER_RUN:
-        log(f"[INFO] {len(to_process)} tickers eligible; capping this run at MAX_PER_RUN={MAX_PER_RUN}.")
+    # Prioritize brand-new tickers first, then errors/stale, then oldest refreshed
+    to_process.sort(key=lambda item: queue_priority(item[1]))
+
+    total_due = len(to_process)
+    if total_due > MAX_PER_RUN:
+        log(f"[INFO] {total_due} CANADA_AI tickers due ({skipped} skipped); capping this run at MAX_PER_RUN={MAX_PER_RUN}.")
         to_process = to_process[:MAX_PER_RUN]
+    else:
+        log(f"[INFO] {total_due} CANADA_AI tickers due ({skipped} skipped).")
 
     if to_process:
         log(f"[INFO] Processing {len(to_process)} CANADA_AI tickers with {MAX_WORKERS} parallel workers...")
         with ThreadPoolExecutor(max_workers=MAX_WORKERS) as executor:
             futures = {
-                executor.submit(extract_ticker, client, row, prev): row["Ticker"].strip()
-                for row, prev in to_process
+                executor.submit(extract_ticker, client, row, prev, idx): row["Ticker"].strip()
+                for idx, (row, prev) in enumerate(to_process)
             }
             for future in as_completed(futures):
                 tk = futures[future]
@@ -308,15 +342,19 @@ def main():
                 except Exception as exc:
                     log(f"[ERROR] Unexpected worker error for {tk}: {exc}")
 
+    seen = set()
+    written = 0
     with open(OUTPUT_CSV, "w", newline="", encoding="utf-8") as f:
         writer = csv.DictWriter(f, fieldnames=fieldnames)
         writer.writeheader()
         for t in tickers:
             tk = t["Ticker"].strip()
-            if tk in existing_rows:
+            if tk in existing_rows and tk not in seen:
                 writer.writerow(existing_rows[tk])
+                seen.add(tk)
+                written += 1
 
-    log(f"Done! Processed {len(to_process)} CANADA_AI tickers. Total rows in {OUTPUT_CSV}: {len(existing_rows)}.")
+    log(f"Done! Processed {len(to_process)} CANADA_AI tickers. Total rows in {OUTPUT_CSV}: {written}.")
 
 
 if __name__ == "__main__":
