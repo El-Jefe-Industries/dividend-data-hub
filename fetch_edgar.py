@@ -24,6 +24,7 @@ TAGS = {
         ("us-gaap", "SalesRevenueNet"),
         ("us-gaap", "RevenueFromContractWithCustomerIncludingAssessedTax"),
         ("ifrs-full", "Revenue"),
+        ("ifrs-full", "RevenueFromContractsWithCustomers"),
     ],
     "Operating_Income": [
         ("us-gaap", "OperatingIncomeLoss"),
@@ -140,7 +141,7 @@ def is_fresh(metric_end, anchor_end):
 
 def fetch_company_facts(cik):
     cik_padded = str(cik).strip().zfill(10)
-    url = f"https://data.sec.gov/api/xbrl/companyfacts/CIK{cik_padded}.json"
+    url = f"[https://data.sec.gov/api/xbrl/companyfacts/CIK](https://data.sec.gov/api/xbrl/companyfacts/CIK){cik_padded}.json"
     req = urllib.request.Request(
         url,
         headers={"User-Agent": USER_AGENT, "Accept-Encoding": "gzip"},
@@ -285,7 +286,7 @@ def process_ticker(row):
     try:
         facts_json = fetch_company_facts(cik)
     except Exception as exc:
-        print(f"[ERROR] {ticker} (CIK {cik}): {exc}")
+        print(f"[ERROR] {ticker} (CIK {cik}): {exc}", flush=True)
         return {
             "Ticker": ticker, "Exchange": exchange, "Report_Curr": prefer_curr,
             "Period_End": "", "Revenue": "", "Operating_Income": "", "DA": "",
@@ -344,9 +345,7 @@ def process_ticker(row):
     if inc_tax is not None and not is_fresh(tax_end, anchor_end):
         inc_tax = None
 
-    # ------------------------------------------------------------------
     # Balance Sheet: Total Debt
-    # ------------------------------------------------------------------
     lt_entries, _ = get_freshest_entries(facts_json, TAGS["Long_Term_Debt"], prefer_curr)
     lt_debt, lt_end = compute_instant(lt_entries)
     if lt_debt is not None and not is_fresh(lt_end, anchor_end):
@@ -371,9 +370,7 @@ def process_ticker(row):
         if stb is not None or cplt is not None:
             st_debt = (stb or 0) + (cplt or 0)
 
-    # ------------------------------------------------------------------
     # Balance Sheet: Cash + Marketable & Non-Marketable Securities
-    # ------------------------------------------------------------------
     comb_entries, _ = get_freshest_entries(facts_json, TAGS["Cash_And_STI_Combined"], prefer_curr)
     comb_cash, comb_end = compute_instant(comb_entries)
     if comb_cash is not None and not is_fresh(comb_end, anchor_end):
@@ -389,7 +386,6 @@ def process_ticker(row):
     if sti is not None and not is_fresh(sti_end, anchor_end):
         sti = None
 
-    # Use combined Cash+STI subtotal when fresh and at least as recent as Cash (prevents double-counting)
     if comb_cash is not None and (not cash_end or comb_end >= cash_end):
         curr_cash_and_sti = comb_cash
     else:
@@ -405,7 +401,6 @@ def process_ticker(row):
     if non_mkt is not None and not is_fresh(non_mkt_end, anchor_end):
         non_mkt = None
 
-    # Fallback to umbrella LongTermInvestments ONLY if both specific non-current buckets are absent
     lt_inv_fallback = None
     if nc_mkt is None and non_mkt is None:
         lt_inv_entries, _ = get_freshest_entries(facts_json, TAGS["Long_Term_Investments_Combined"], prefer_curr)
@@ -448,7 +443,8 @@ def process_ticker(row):
         f"[OK] {ticker} | {report_curr} | {anchor_end} | {flag} | "
         f"Debt={to_millions(total_debt)} | CurrCash={to_millions(curr_cash_and_sti)} | "
         f"NC_Mkt={to_millions(nc_mkt)} | NonMkt={to_millions(non_mkt or lt_inv_fallback)} | "
-        f"NetDebt={to_millions(net_debt)}"
+        f"NetDebt={to_millions(net_debt)}",
+        flush=True,
     )
 
     return {
@@ -493,7 +489,7 @@ def main():
             if tk in existing_rows:
                 writer.writerow(existing_rows[tk])
 
-    print(f"Done! Wrote {len(existing_rows)} rows to {OUTPUT_CSV}.")
+    print(f"Done! Wrote {len(existing_rows)} rows to {OUTPUT_CSV}.", flush=True)
 
 
 if __name__ == "__main__":
