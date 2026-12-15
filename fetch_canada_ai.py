@@ -20,7 +20,7 @@ OUTPUT_CSV = "fundamentals.csv"
 # - Paid tier includes 1,500 FREE grounded prompts/day (billed per prompt, not per search query)
 # - ~$0.30/1M input, ~$2.50/1M output with thinking_budget=0
 # Override via CANADA_AI_MODEL env var (e.g., "gemini-3.1-flash-lite") if ever needed.
-MODEL_ID = os.environ.get("CANADA_AI_MODEL", "gemini-3.5-flash-lite").strip() or "gemini-3.5-flash-lite"
+MODEL_ID = os.environ.get("CANADA_AI_MODEL", "gemini-2.5-flash-lite").strip() or "gemini-2.5-flash-lite"
 
 REFRESH_DAYS = 90               # Quarterly cooldown for clean OK rows
 PARTIAL_REFRESH_DAYS = 90       # Quarterly cooldown for banks/insurers with expected missing fields
