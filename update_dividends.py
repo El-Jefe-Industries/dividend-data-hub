@@ -46,7 +46,7 @@ except ImportError:
 # =============================================================================
 # Top-Level Configuration Constants
 # =============================================================================
-SIMPLE_MODEL_NAME: str = "gemini-2.5-flash-lite"
+SIMPLE_MODEL_NAME: str = "gemini-3.5-flash-lite"
 COMPLEX_MODEL_NAME: str = "gemini-3.5-flash-lite"
 REFRESH_DAYS: int = 30
 DEFAULT_LIMIT: int = 100
