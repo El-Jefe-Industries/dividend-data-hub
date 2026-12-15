@@ -1104,16 +1104,16 @@ CAE.TO,TSX,CAD,2026-09-30,4910.0,439.47,219.64,128.91,,38.04,1790.0,319.34,AI_TT
 CPX.TO,TSX,CAD,2026-09-30,3850.0,372.0,,910.0,,-6.0,6660.0,157.4,AI_TTM,2026-12-15,MISSING: DA
 HBM.TO,TSX,USD,2026-09-30,2887.4,734.8,383.5,450.0,45.2,418.1,0.0,444.15,AI_TTM,2026-12-15,OK
 ELD.TO,TSX,USD,2026-09-30,2109.0,,,,,225.0,1593.17,200.8,AI_TTM,2026-12-15,"MISSING: OpInc,DA,CapEx"
-GMIN.TO,TSX,CAD,,,,,,,,,,AI_ERROR,2026-12-14,"AI_FAILED: 429 RESOURCE_EXHAUSTED. {'error': {'code': 429, 'message': 'Your project has exc"
-FTT.TO,TSX,CAD,,,,,,,,,,AI_ERROR,2026-12-14,"AI_FAILED: 429 RESOURCE_EXHAUSTED. {'error': {'code': 429, 'message': 'Your project has exc"
+GMIN.TO,TSX,USD,2026-09-30,,,,,,,,,AI_TTM,2026-12-15,"MISSING: Rev,OpInc,DA,CapEx,Tax,NetDebt,Shares"
+FTT.TO,TSX,CAD,2026-09-30,11360.0,892.0,,,,183.0,2450.0,129.06,AI_TTM,2026-12-15,"MISSING: DA,CapEx"
 BEP.UN,TSX,CAD,,,,,,,,,,AI_ERROR,2026-12-14,"AI_FAILED: 429 RESOURCE_EXHAUSTED. {'error': {'code': 429, 'message': 'Your project has exc"
-DSG.TO,TSX,CAD,,,,,,,,,,AI_ERROR,2026-12-14,"AI_FAILED: 429 RESOURCE_EXHAUSTED. {'error': {'code': 429, 'message': 'Your project has exc"
+DSG.TO,TSX,USD,2026-10-31,805.83,259.0,95.5,10.5,-7.4,59.8,-253.74,85.58,AI_TTM,2026-12-15,OK
 CTC.A.TO,TSX,CAD,,,,,,,,,,AI_ERROR,2026-12-14,"AI_FAILED: 429 RESOURCE_EXHAUSTED. {'error': {'code': 429, 'message': 'Your project has exc"
-SAP.TO,TSX,CAD,,,,,,,,,,AI_ERROR,2026-12-14,"AI_FAILED: 429 RESOURCE_EXHAUSTED. {'error': {'code': 429, 'message': 'Your project has exc"
+SAP.TO,TSX,CAD,2026-09-30,17798.0,1134.0,499.0,340.0,110.0,251.0,2489.0,406.0,AI_TTM,2026-12-15,OK
 TFII.TO,TSX,USD,2026-09-30,8415.7,651.9,589.6,285.3,166.4,104.4,,82.58,AI_TTM,2026-12-14,MISSING: NetDebt
 LUG.TO,TSX,CAD,,,,,,,,,,AI_ERROR,2026-12-14,"AI_FAILED: 429 RESOURCE_EXHAUSTED. {'error': {'code': 429, 'message': 'Your project has exc"
 SOBO.TO,TSX,CAD,,,,,,,,,,AI_ERROR,2026-12-14,"AI_FAILED: 429 RESOURCE_EXHAUSTED. {'error': {'code': 429, 'message': 'Your project has exc"
-DPM.TO,TSX,CAD,,,,,,,,,,AI_ERROR,2026-12-14,"AI_FAILED: 429 RESOURCE_EXHAUSTED. {'error': {'code': 429, 'message': 'Your project has exc"
+DPM.TO,TSX,USD,2026-06-30,1292.0,725.0,,,,,,,AI_TTM,2026-12-15,"MISSING: DA,CapEx,Tax,NetDebt,Shares"
 OR.TO,TSX,CAD,,,,,,,,,,AI_ERROR,2026-12-14,"AI_FAILED: 429 RESOURCE_EXHAUSTED. {'error': {'code': 429, 'message': 'Your project has exc"
 FSV.TO,TSX,CAD,,,,,,,,,,AI_ERROR,2026-12-14,"AI_FAILED: 429 RESOURCE_EXHAUSTED. {'error': {'code': 429, 'message': 'Your project has exc"
 QBR.B.TO,TSX,CAD,,,,,,,,,,AI_ERROR,2026-12-14,"AI_FAILED: 429 RESOURCE_EXHAUSTED. {'error': {'code': 429, 'message': 'Your project has exc"
